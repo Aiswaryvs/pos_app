@@ -393,6 +393,7 @@ frappe.require('point-of-sale.bundle.js', () => {
 					this.order_summary.events.new_order();
 				});
 			});
+			
 			$bar.find('.item-group').on('click', function () {
 				const selected_group = $(this).data('group');
 				if (cur_pos.item_selector && cur_pos.item_selector.item_group_field) {

@@ -64,7 +64,7 @@ def submit_pos_invoice(docname, walkin_mobile=None, walkin_email=None):
         is_walkin_customer,
         normalize_phone,
         get_or_create_walkin_contact,
-        clear_walkin_customer_master,
+        clear_all_walkin_source_contacts
     )
 
     doc = frappe.get_doc("POS Invoice", docname)
@@ -91,21 +91,21 @@ def submit_pos_invoice(docname, walkin_mobile=None, walkin_email=None):
         }
 
     standalone_contact = None
-    master_contact_name = ""
+    source_contact_name = ""
 
     if is_walkin_customer(customer):
-        # If JS did not pass values, read them from the master walkin contact
+        # If JS did not pass values, read from latest walkin-style source contact
         if not walkin_mobile or not walkin_email:
-            master = get_walkin_master_details(customer)
-            master_contact_name = master.get("contact_name") or ""
+            source = get_latest_walkin_source_details(customer)
+            source_contact_name = source.get("contact_name") or ""
 
             if not walkin_mobile:
-                walkin_mobile = normalize_phone(master.get("mobile"))
+                walkin_mobile = normalize_phone(source.get("mobile"))
 
             if not walkin_email:
-                walkin_email = (master.get("email") or "").strip()
+                walkin_email = (source.get("email") or "").strip()
 
-        # Save onto invoice draft first
+        # save values on draft invoice
         doc.custom_whatsapp_number = walkin_mobile or ""
         doc.custom_email_address = walkin_email or ""
         doc.contact_mobile = walkin_mobile or ""
@@ -115,7 +115,7 @@ def submit_pos_invoice(docname, walkin_mobile=None, walkin_email=None):
 
         doc.save(ignore_permissions=True)
 
-        # Create/reuse separate standalone contact
+        # create separate standalone contact
         if walkin_mobile:
             standalone_contact = get_or_create_walkin_contact(
                 customer=customer,
@@ -126,23 +126,41 @@ def submit_pos_invoice(docname, walkin_mobile=None, walkin_email=None):
     if doc.docstatus == 0:
         doc.submit()
 
-    # Force-write values back after submit so they stay visible
     if is_walkin_customer(customer):
-        frappe.db.set_value("POS Invoice", doc.name, "custom_whatsapp_number", walkin_mobile or "", update_modified=False)
-        frappe.db.set_value("POS Invoice", doc.name, "custom_email_address", walkin_email or "", update_modified=False)
-        frappe.db.set_value("POS Invoice", doc.name, "contact_mobile", walkin_mobile or "", update_modified=False)
-        frappe.db.set_value("POS Invoice", doc.name, "contact_email", walkin_email or "", update_modified=False)
-        frappe.db.set_value("POS Invoice", doc.name, "contact_display", walkin_mobile or walkin_email or "", update_modified=False)
-        frappe.db.set_value("POS Invoice", doc.name, "contact_person", "", update_modified=False)
+        # force values back after submit so they remain visible
+        frappe.db.set_value(
+            "POS Invoice", doc.name, "custom_whatsapp_number",
+            walkin_mobile or "", update_modified=False
+        )
+        frappe.db.set_value(
+            "POS Invoice", doc.name, "custom_email_address",
+            walkin_email or "", update_modified=False
+        )
+        frappe.db.set_value(
+            "POS Invoice", doc.name, "contact_mobile",
+            walkin_mobile or "", update_modified=False
+        )
+        frappe.db.set_value(
+            "POS Invoice", doc.name, "contact_email",
+            walkin_email or "", update_modified=False
+        )
+        frappe.db.set_value(
+            "POS Invoice", doc.name, "contact_display",
+            walkin_mobile or walkin_email or "", update_modified=False
+        )
+        frappe.db.set_value(
+            "POS Invoice", doc.name, "contact_person",
+            "", update_modified=False
+        )
         frappe.db.commit()
 
-        # Clear the master walkin contact so dropdown stays blank next time
-        clear_walkin_customer_master(customer)
+        # clear all walkin source contacts so dropdown stays blank next time
+        clear_all_walkin_source_contacts(customer)
 
         frappe.log_error(
             (
                 f"docname: {doc.name}\n"
-                f"master_contact_used: {master_contact_name}\n"
+                f"source_contact_used: {source_contact_name}\n"
                 f"walkin_mobile final: {walkin_mobile or ''}\n"
                 f"walkin_email final: {walkin_email or ''}\n"
                 f"standalone_contact_created: {standalone_contact or ''}"
@@ -185,36 +203,57 @@ def get_walkin_master_contact(customer="walkin customer"):
     return frappe.get_doc("Contact", rows[0].name)
 
 
-def get_walkin_master_details(customer="walkin customer"):
-    contact = get_walkin_master_contact(customer)
-    if not contact:
-        return {"mobile": "", "email": "", "contact_name": ""}
+def get_latest_walkin_source_details(customer="walkin customer"):
+    rows = frappe.db.sql("""
+        SELECT DISTINCT
+            c.name,
+            c.first_name,
+            c.last_name,
+            c.email_id,
+            c.mobile_no,
+            c.phone,
+            c.modified
+        FROM `tabContact` c
+        LEFT JOIN `tabDynamic Link` dl
+            ON dl.parent = c.name
+            AND dl.parenttype = 'Contact'
+            AND dl.link_doctype = 'Customer'
+            AND dl.link_name = %s
+        WHERE
+            LOWER(COALESCE(c.first_name, '')) IN ('walkin customer', 'walk in customer', 'walk-in customer')
+            OR dl.name IS NOT NULL
+        ORDER BY c.modified DESC
+    """, (customer,), as_dict=True)
 
-    mobile = ""
-    email = ""
+    for row in rows:
+        contact = frappe.get_doc("Contact", row.name)
 
-    for p in contact.phone_nos or []:
-        if p.phone:
-            mobile = p.phone
-            if getattr(p, "is_primary_mobile_no", 0) or getattr(p, "is_primary_phone", 0):
-                break
+        mobile = (row.mobile_no or row.phone or "").strip()
+        email = (row.email_id or "").strip()
 
-    if not mobile:
-        mobile = (contact.mobile_no or contact.phone or "").strip()
+        if not mobile:
+            for p in contact.phone_nos or []:
+                if p.phone:
+                    mobile = p.phone.strip()
+                    break
 
-    for e in contact.email_ids or []:
-        if e.email_id:
-            email = e.email_id
-            if getattr(e, "is_primary", 0):
-                break
+        if not email:
+            for e in contact.email_ids or []:
+                if e.email_id:
+                    email = e.email_id.strip()
+                    break
 
-    if not email:
-        email = (contact.email_id or "").strip()
+        if mobile or email:
+            return {
+                "mobile": mobile or "",
+                "email": email or "",
+                "contact_name": contact.name
+            }
 
     return {
-        "mobile": mobile or "",
-        "email": email or "",
-        "contact_name": contact.name
+        "mobile": "",
+        "email": "",
+        "contact_name": ""
     }
 
 

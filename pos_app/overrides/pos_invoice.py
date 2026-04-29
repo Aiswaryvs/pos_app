@@ -370,7 +370,7 @@ def submit_stock_entry(doc, method):
 
 import frappe
 import re
-
+from pos_app.public.api import get_walkin_master_contact,get_latest_walkin_source_details
 
 WALKIN_CUSTOMER_NAMES = {
     "walkin customer",
@@ -459,41 +459,41 @@ def get_or_create_walkin_contact(customer, mobile_no=None, email_id=None):
     contact.insert(ignore_permissions=True)
     return contact.name
 
-def clear_walkin_customer_master(customer):
-    if not customer or not is_walkin_customer(customer):
-        return
+# def clear_walkin_customer_master(customer):
+#     if not customer or not is_walkin_customer(customer):
+#         return
 
-    if frappe.db.exists("Customer", customer):
-        cust = frappe.get_doc("Customer", customer)
+#     if frappe.db.exists("Customer", customer):
+#         cust = frappe.get_doc("Customer", customer)
 
-        if hasattr(cust, "customer_primary_contact"):
-            cust.customer_primary_contact = ""
+#         if hasattr(cust, "customer_primary_contact"):
+#             cust.customer_primary_contact = ""
 
-        if hasattr(cust, "mobile_no"):
-            cust.mobile_no = ""
+#         if hasattr(cust, "mobile_no"):
+#             cust.mobile_no = ""
 
-        if hasattr(cust, "email_id"):
-            cust.email_id = ""
+#         if hasattr(cust, "email_id"):
+#             cust.email_id = ""
 
-        cust.save(ignore_permissions=True)
+#         cust.save(ignore_permissions=True)
 
-    linked_contacts = frappe.db.sql("""
-        SELECT DISTINCT c.name, c.first_name, c.last_name
-        FROM `tabContact` c
-        INNER JOIN `tabDynamic Link` dl
-            ON dl.parent = c.name
-        WHERE dl.link_doctype = 'Customer'
-          AND dl.link_name = %s
-    """, (customer,), as_dict=True)
+#     linked_contacts = frappe.db.sql("""
+#         SELECT DISTINCT c.name, c.first_name, c.last_name
+#         FROM `tabContact` c
+#         INNER JOIN `tabDynamic Link` dl
+#             ON dl.parent = c.name
+#         WHERE dl.link_doctype = 'Customer'
+#           AND dl.link_name = %s
+#     """, (customer,), as_dict=True)
 
-    for row in linked_contacts:
-        contact = frappe.get_doc("Contact", row.name)
-        full_name = " ".join(filter(None, [contact.first_name, contact.last_name])).strip().lower()
+#     for row in linked_contacts:
+#         contact = frappe.get_doc("Contact", row.name)
+#         full_name = " ".join(filter(None, [contact.first_name, contact.last_name])).strip().lower()
 
-        if full_name in ("walkin customer", "walk in customer", "walk-in customer"):
-            contact.phone_nos = []
-            contact.email_ids = []
-            contact.save(ignore_permissions=True)
+#         if full_name in ("walkin customer", "walk in customer", "walk-in customer"):
+#             contact.phone_nos = []
+#             contact.email_ids = []
+#             contact.save(ignore_permissions=True)
 
 def set_contact_details_in_pos_invoice(doc, method=None):
     if not doc.customer:
@@ -501,7 +501,6 @@ def set_contact_details_in_pos_invoice(doc, method=None):
 
     customer = (doc.customer or "").strip()
 
-    # Always prefer values already on invoice
     whatsapp_number = (doc.get("custom_whatsapp_number") or "").strip()
     email_address = (doc.get("custom_email_address") or "").strip()
 
@@ -523,9 +522,7 @@ def set_contact_details_in_pos_invoice(doc, method=None):
 
     whatsapp_number = normalize_phone(whatsapp_number)
 
-    # WALKIN CUSTOMER FLOW
     if is_walkin_customer(customer):
-        # keep values on invoice
         doc.custom_whatsapp_number = whatsapp_number or ""
         doc.custom_email_address = email_address or ""
 
@@ -535,10 +532,6 @@ def set_contact_details_in_pos_invoice(doc, method=None):
         if hasattr(doc, "contact_email"):
             doc.contact_email = email_address or ""
 
-        # IMPORTANT:
-        # standalone walkin contact should NOT be assigned to invoice contact_person
-        # otherwise ERPNext throws:
-        # "Contact Person does not belong to the walkin customer"
         if hasattr(doc, "contact_person"):
             doc.contact_person = ""
 
@@ -547,7 +540,6 @@ def set_contact_details_in_pos_invoice(doc, method=None):
 
         return
 
-    # NORMAL CUSTOMER FLOW
     rows = frappe.db.sql("""
         SELECT c.name
         FROM `tabContact` c
@@ -591,6 +583,104 @@ def set_contact_details_in_pos_invoice(doc, method=None):
     doc.custom_email_address = email_address or ""
 
 
-def cleanup_walkin_customer_after_submit(doc, method=None):
-    if doc.customer and is_walkin_customer(doc.customer):
-        clear_walkin_customer_master(doc.customer)
+def clear_all_walkin_source_contacts(customer="walkin customer"):
+    rows = frappe.db.sql("""
+        SELECT DISTINCT c.name
+        FROM `tabContact` c
+        LEFT JOIN `tabDynamic Link` dl
+            ON dl.parent = c.name
+            AND dl.parenttype = 'Contact'
+            AND dl.link_doctype = 'Customer'
+            AND dl.link_name = %s
+        WHERE
+            LOWER(COALESCE(c.first_name, '')) IN ('walkin customer', 'walk in customer', 'walk-in customer')
+            OR dl.name IS NOT NULL
+    """, (customer,), as_dict=True)
+
+    for row in rows:
+        contact = frappe.get_doc("Contact", row.name)
+        contact.phone_nos = []
+        contact.email_ids = []
+        contact.email_id = ""
+        contact.mobile_no = ""
+        contact.phone = ""
+        contact.save(ignore_permissions=True)
+
+def finalize_walkin_after_submit(doc, method=None):
+    if not doc.customer or not is_walkin_customer(doc.customer):
+        return
+
+    details = get_latest_walkin_source_details(doc.customer)
+    walkin_mobile = normalize_phone(details.get("mobile"))
+    walkin_email = (details.get("email") or "").strip()
+
+    standalone_contact = None
+    if walkin_mobile:
+        standalone_contact = get_or_create_walkin_contact(
+            customer=doc.customer,
+            mobile_no=walkin_mobile,
+            email_id=walkin_email
+        )
+
+    # write values onto submitted invoice
+    frappe.db.set_value("POS Invoice", doc.name, "custom_whatsapp_number", walkin_mobile or "", update_modified=False)
+    frappe.db.set_value("POS Invoice", doc.name, "custom_email_address", walkin_email or "", update_modified=False)
+    frappe.db.set_value("POS Invoice", doc.name, "contact_mobile", walkin_mobile or "", update_modified=False)
+    frappe.db.set_value("POS Invoice", doc.name, "contact_email", walkin_email or "", update_modified=False)
+    frappe.db.set_value("POS Invoice", doc.name, "contact_display", walkin_mobile or walkin_email or "", update_modified=False)
+    frappe.db.set_value("POS Invoice", doc.name, "contact_person", "", update_modified=False)
+    frappe.db.commit()
+
+    clear_all_walkin_source_contacts(doc.customer)
+
+    frappe.log_error(
+        (
+            f"docname: {doc.name}\n"
+            f"master_contact_used: {details.get('contact_name')}\n"
+            f"walkin_mobile final: {walkin_mobile}\n"
+            f"walkin_email final: {walkin_email}\n"
+            f"standalone_contact_created: {standalone_contact or ''}"
+        ),
+        "Walkin Finalize After Submit"
+    )
+
+
+def clear_walkin_customer_master(customer="walkin customer"):
+    import frappe
+
+    # clear linked walkin contacts
+    rows = frappe.db.sql("""
+        SELECT DISTINCT c.name
+        FROM `tabContact` c
+        INNER JOIN `tabDynamic Link` dl
+            ON dl.parent = c.name
+        WHERE dl.parenttype = 'Contact'
+          AND dl.link_doctype = 'Customer'
+          AND dl.link_name = %s
+    """, (customer,), as_dict=True)
+
+    for row in rows:
+        c = frappe.get_doc("Contact", row.name)
+
+        c.phone_nos = []
+        c.email_ids = []
+        c.mobile_no = ""
+        c.phone = ""
+        c.email_id = ""
+
+        c.save(ignore_permissions=True)
+
+    # clear customer master fields too
+    if frappe.db.exists("Customer", customer):
+        cust = frappe.get_doc("Customer", customer)
+
+        for fieldname in ["mobile_no", "email_id", "phone", "customer_primary_contact"]:
+            if hasattr(cust, fieldname):
+                setattr(cust, fieldname, "")
+
+        cust.save(ignore_permissions=True)
+
+    frappe.db.commit()
+# def cleanup_walkin_customer_after_submit(doc, method=None):
+#     if doc.customer and is_walkin_customer(doc.customer):
+#         clear_walkin_customer_master(doc.customer)

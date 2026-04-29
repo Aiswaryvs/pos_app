@@ -132,8 +132,9 @@ doc_events = {
 		"on_submit": ["pos_app.overrides.pos_invoice.update_reserved_qty",
 					  "pos_app.overrides.pos_invoice.submit_stock_entry",
                        "pos_app.pos_invoice_whatsapp.send_pos_invoice_whatsapp",
-                       "pos_app.overrides.pos_invoice.cleanup_walkin_customer_after_submit"
-					#   "pos_app.pos_app.doctype.kitchen_order.kitchen_order.create_kitchen_orders_from_invoice"
+                    #    "pos_app.overrides.pos_invoice.cleanup_walkin_customer_after_submit",
+                       "pos_app.overrides.pos_invoice.finalize_walkin_after_submit",
+					
 ],
 		"on_cancel": "pos_app.overrides.pos_invoice.update_reserved_qty_cancel",
 
